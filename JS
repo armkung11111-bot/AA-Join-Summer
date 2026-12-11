@@ -1,0 +1,445 @@
+-- MELOSOCUTE | Summer party gate
+-- Run in the lobby on the party leader only.
+local REQUIRED_PLAYERS = 6 -- 1-6, INCLUDING yourself
+local STABLE_SECONDS = 0
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local Http = game:GetService("HttpService")
+local SETTINGS_FILE = "MELO_SummerParty_Settings.json"
+local config = {players = 6, theme = "Dark", autoHide = true, uiVersion = 3, names = {}, autoInvite = true}
+local function parseNames(text)
+    local result, seen = {}, {}
+    for name in tostring(text):gmatch("[^,%s;]+") do
+        name = name:lower():gsub("^@", "")
+        if #name < 3 or #name > 20 or not name:match("^[a-z0-9_]+$") then
+            return nil, "Invalid username: " .. name
+        end
+        if not seen[name] then
+            seen[name] = true
+            table.insert(result, name)
+        end
+    end
+    if #result > 5 then return nil, "Maximum 5 invited usernames" end
+    return result
+end
+local themes = {Dark = true, Darker = true, Amethyst = true, Aqua = true, Rose = true, Light = true}
+local storageMessage = "No saved settings; using defaults"
+if type(readfile) == "function" then
+    local ok, data = pcall(function() return Http:JSONDecode(readfile(SETTINGS_FILE)) end)
+    if ok and type(data) == "table" then
+        if type(data.players) == "number" and data.players >= 1 and data.players <= 6 and data.players % 1 == 0 then config.players = data.players end
+        if type(data.theme) == "string" and themes[data.theme] then config.theme = data.theme end
+        if data.uiVersion == 3 and type(data.autoHide) == "boolean" then config.autoHide = data.autoHide end
+        if type(data.autoInvite) == "boolean" then config.autoInvite = data.autoInvite end
+        if type(data.names) == "table" then
+            local strings = {}
+            for _, name in ipairs(data.names) do
+                if type(name) == "string" then table.insert(strings, name) end
+            end
+            config.names = parseNames(table.concat(strings, ",")) or {}
+        end
+        storageMessage = "Saved settings loaded"
+    end
+else
+    storageMessage = "readfile unavailable; settings cannot be loaded"
+end
+REQUIRED_PLAYERS = config.players
+local storageInfo
+local function saveSettings()
+    local ok, reason = false, "writefile unavailable"
+    if type(writefile) == "function" then
+        ok, reason = pcall(function() writefile(SETTINGS_FILE, Http:JSONEncode(config)) end)
+    end
+    storageMessage = ok and "Settings saved automatically" or ("Save failed: " .. tostring(reason))
+    if storageInfo then storageInfo:SetDesc(storageMessage) end
+    if not ok then warn("[Summer Party] " .. storageMessage) end
+end
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+local env = getgenv and getgenv() or _G
+assert(REQUIRED_PLAYERS >= 1 and REQUIRED_PLAYERS <= 6
+    and REQUIRED_PLAYERS % 1 == 0, "REQUIRED_PLAYERS must be 1-6")
+if env.MeloSummerParty then env.MeloSummerParty.stop() end
+local S = {running = true, enabled = true, busy = false, connections = {}}
+env.MeloSummerParty = S
+
+local loaded, Fluent = pcall(function()
+    return loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+end)
+if not loaded or type(Fluent) ~= "table" then
+    S.stop = function() S.running = false end
+    S.stop()
+    warn("[Summer Party] Cannot load Fluent: " .. tostring(Fluent))
+    return
+end
+local Window = Fluent:CreateWindow({
+    Title = "MELOSOCUTE", SubTitle = "Summer Party",
+    TabWidth = 150, Size = UDim2.fromOffset(580, 460),
+    Acrylic = false, Theme = config.theme, MinimizeKey = Enum.KeyCode.LeftControl
+})
+local launcherGui = Instance.new("ScreenGui")
+launcherGui.Name = "MeloSummerLauncher"
+launcherGui.ResetOnSpawn = false
+launcherGui.DisplayOrder = 1000
+launcherGui.Parent = PG
+local launcher = Instance.new("TextButton")
+launcher.Name = "OpenUI"
+launcher.Size = UDim2.fromOffset(116, 42)
+launcher.Position = UDim2.new(0, 12, 0.5, -21)
+launcher.BackgroundColor3 = Color3.fromRGB(23, 39, 62)
+launcher.TextColor3 = Color3.fromRGB(110, 222, 255)
+launcher.Text = "MELO | UI"
+launcher.Font = Enum.Font.GothamBold
+launcher.TextSize = 14
+launcher.Parent = launcherGui
+Instance.new("UICorner", launcher).CornerRadius = UDim.new(0, 12)
+local launcherStroke = Instance.new("UIStroke", launcher)
+launcherStroke.Color = Color3.fromRGB(57, 153, 199)
+table.insert(S.connections, launcher.Activated:Connect(function()
+    if S.running and not Fluent.Unloaded then Window:Minimize() end
+end))
+local Main = Window:AddTab({Title = "Summer Event", Icon = "sun"})
+local Party = Window:AddTab({Title = "Party Invite", Icon = "users"})
+local Settings = Window:AddTab({Title = "ตั้งค่า", Icon = "settings"})
+Main:AddParagraph({Title = "Summer Event • Hard", Content = "สำหรับหัวหน้าปาร์ตี้ในล็อบบี้ • นับรวมตัวเรา\nเปิดเมนูเชิญปาร์ตี้หนึ่งครั้งก่อนเริ่มใช้งาน"})
+local selector = Main:AddDropdown("SummerPartySize", {
+    Title = "จำนวนสมาชิกที่ต้องการ", Description = "เลือก 1–6 คน รวมตัวเรา",
+    Values = {"1", "2", "3", "4", "5", "6"}, Multi = false, Default = tostring(REQUIRED_PLAYERS)
+})
+local activity = Main:AddParagraph({Title = "สถานะ", Content = "หยุดอยู่"})
+local control = Main:AddToggle("SummerEnabled", {Title = "เริ่มรอสมาชิก / หยุด", Default = true})
+local syncing = false
+local function refreshControls()
+    syncing = true
+    if control.Value ~= S.enabled then control:SetValue(S.enabled) end
+    if selector.Value ~= tostring(REQUIRED_PLAYERS) then selector:SetValue(tostring(REQUIRED_PLAYERS)) end
+    syncing = false
+end
+local previousStatus
+local function status(text)
+    if S.running and not Fluent.Unloaded then
+        if text ~= previousStatus then activity:SetDesc(text); previousStatus = text end
+        refreshControls()
+    end
+end
+function S.stop()
+    S.running = false
+    S.enabled = false
+    for _, connection in ipairs(S.connections) do connection:Disconnect() end
+    launcherGui:Destroy()
+    if not Fluent.Unloaded then Fluent:Destroy() end
+end
+selector:OnChanged(function(value)
+    if syncing then return end
+    if S.busy then
+        status("กำลังเปิดพอร์ทัล กรุณารอให้เสร็จก่อนเปลี่ยนจำนวน")
+        return
+    end
+    local number = tonumber(value)
+    if not number or number < 1 or number > 6 or number % 1 ~= 0 then refreshControls(); return end
+    REQUIRED_PLAYERS = number
+    config.players = number
+    saveSettings()
+    S.selectionRevision = (S.selectionRevision or 0) + 1
+    status("เลือก " .. number .. " คนแล้ว" .. (S.enabled and " — กำลังรอสมาชิก" or " — หยุดอยู่"))
+end)
+Settings:AddDropdown("SummerTheme", {
+    Title = "ธีม", Values = {"Dark", "Darker", "Amethyst", "Aqua", "Rose", "Light"},
+    Default = config.theme, Callback = function(value)
+        if not themes[value] then return end
+        Fluent:SetTheme(value)
+        config.theme = value
+        saveSettings()
+    end
+})
+storageInfo = Settings:AddParagraph({Title = "การบันทึกตั้งค่า", Content = storageMessage})
+local hideRevision = 0
+local function scheduleHide()
+    hideRevision = hideRevision + 1
+    local revision = hideRevision
+    if not config.autoHide then return end
+    task.delay(2, function()
+        if revision == hideRevision and S.running and not Fluent.Unloaded
+            and config.autoHide and not Window.Minimized then Window:Minimize() end
+    end)
+end
+local autoHide = Settings:AddToggle("SummerAutoHide", {
+    Title = "ซ่อน UI อัตโนมัติ", Description = "ซ่อนหลังเปิด 2 วินาที • Left Ctrl เพื่อแสดง", Default = config.autoHide
+})
+autoHide:OnChanged(function(value)
+    config.autoHide = value == true
+    saveSettings()
+    scheduleHide()
+end)
+Settings:AddParagraph({Title = "เริ่มการทำงาน", Content = "โหลดค่าที่เซฟแล้วเริ่มรอทันที เมื่อคนครบจะเปิด Summer Hard และกด Start อัตโนมัติ"})
+Settings:AddParagraph({Title = "ปุ่มลัด", Content = "F6: เริ่ม / หยุด\nปุ่มลอย MELO | UI: ซ่อน / แสดงหน้าต่าง\nตรวจจำนวนสมาชิกทุก 0.5 วินาที ไม่มีเวลารอเพิ่ม"})
+Settings:AddButton({Title = "ปิดและหยุดสคริปต์", Callback = S.stop})
+Window:SelectTab(1)
+scheduleHide()
+local inviteStatus = Party:AddParagraph({Title = "สถานะเชิญ", Content = "ใส่ Username ของเพื่อนที่ต้องการเชิญ"})
+Party:AddParagraph({Title = "ออโต้เชิญ", Content = "ใช้ Username ไม่ใช่ Display Name • สูงสุด 5 ชื่อ\nกรอกชื่อแล้วกดเพิ่มชื่อ หรือเลือกรายชื่อแล้วกดลบ\nลบจากรายชื่อออโต้เชิญเท่านั้น ไม่เตะออกจากปาร์ตี้"})
+local nameInput = Party:AddInput("SummerNewInviteName", {
+    Title = "ชื่อที่จะเพิ่ม", Default = "", Placeholder = "PlayerOne", Finished = false
+})
+local emptyChoice = "(ไม่มีรายชื่อ)"
+local function nameValues()
+    local values = {}
+    for _, name in ipairs(config.names) do table.insert(values, name) end
+    if #values == 0 then values[1] = emptyChoice end
+    return values
+end
+local namePicker = Party:AddDropdown("SummerSelectedInviteName", {
+    Title = "เลือกรายชื่อ", Values = nameValues(), Multi = false,
+    Default = config.names[1] or emptyChoice
+})
+local editInfo = Party:AddParagraph({Title = "จัดการรายชื่อ", Content = "มี " .. #config.names .. " / 5 ชื่อ"})
+local function refreshNames(selected)
+    namePicker:SetValues(nameValues())
+    namePicker:SetValue(selected or config.names[1] or emptyChoice)
+    saveSettings()
+end
+Party:AddButton({
+    Title = "เพิ่มชื่อ", Callback = function()
+        if S.busy then editInfo:SetDesc("กำลังเปิดพอร์ทัล กรุณารอก่อนแก้รายชื่อ"); return end
+        local names, reason = parseNames(nameInput.Value or "")
+        if not names then editInfo:SetDesc(reason); return end
+        if #names ~= 1 then editInfo:SetDesc("กรอก Username ครั้งละ 1 ชื่อ"); return end
+        local name = names[1]
+        if name == LP.Name:lower() then editInfo:SetDesc("ไม่ต้องเพิ่มชื่อตัวเอง"); return end
+        for _, saved in ipairs(config.names) do
+            if saved == name then editInfo:SetDesc("มีชื่อนี้อยู่แล้ว"); return end
+        end
+        if #config.names >= 5 then editInfo:SetDesc("ครบ 5 ชื่อแล้ว กรุณาลบชื่อก่อนเพิ่ม"); return end
+        table.insert(config.names, name)
+        refreshNames(name)
+        nameInput:SetValue("")
+        editInfo:SetDesc("เพิ่ม " .. name .. " แล้ว • " .. #config.names .. " / 5 ชื่อ")
+    end
+})
+Party:AddButton({
+    Title = "ลบชื่อที่เลือก", Callback = function()
+        if S.busy then editInfo:SetDesc("กำลังเปิดพอร์ทัล กรุณารอก่อนแก้รายชื่อ"); return end
+        local selected = namePicker.Value
+        for index, name in ipairs(config.names) do
+            if name == selected then
+                table.remove(config.names, index)
+                refreshNames()
+                editInfo:SetDesc("ลบ " .. name .. " จากรายชื่อออโต้เชิญแล้ว")
+                return
+            end
+        end
+        editInfo:SetDesc("ยังไม่ได้เลือกรายชื่อที่จะลบ")
+    end
+})
+Party:AddToggle("SummerAutoInvite", {
+    Title = "ออโต้เชิญเข้าปาร์ตี้", Default = config.autoInvite,
+    Callback = function(value) config.autoInvite = value == true; saveSettings() end
+})
+local function clean(text)
+    return text:lower():gsub("%s+", ""):gsub("^@", "")
+end
+local function partyCount()
+    local node = PG
+    for _, name in ipairs({"PartyInviteList", "grid", "List", "Outer", "Scroll"}) do
+        node = node:FindFirstChild(name)
+        if not node then return nil end
+    end
+    local seen = {[clean(LP.Name)] = true}
+    local count = 1
+    for _, row in ipairs(node:GetChildren()) do
+        local label = row:FindFirstChild("UserName")
+        local options = row:FindFirstChild("Options")
+        local joined = options and options:FindFirstChild("Joined")
+        if label and label:IsA("TextLabel") and joined
+            and joined:IsA("GuiObject") and joined.Visible then
+            local name = clean(label.Text)
+            if name ~= "" and not seen[name] then
+                seen[name] = true
+                count = count + 1
+            end
+        end
+    end
+    return count, seen
+end
+local inviteHistory, inviteInFlight = {}, {}
+task.spawn(function()
+    while S.running do
+        task.wait(1)
+        if not S.running or Fluent.Unloaded then break end
+        if S.enabled and config.autoInvite and not S.busy then
+            local count, joined = partyCount()
+            if not count then
+                inviteStatus:SetDesc("เปิดเมนูเชิญปาร์ตี้หนึ่งครั้งเพื่ออ่านสมาชิก")
+            elseif count >= REQUIRED_PLAYERS then
+                inviteStatus:SetDesc("สมาชิกครบแล้ว หยุดเชิญ")
+            else
+                local endpoints = RS:FindFirstChild("endpoints")
+                local remotes = endpoints and endpoints:FindFirstChild("client_to_server")
+                local remote = remotes and remotes:FindFirstChild("party_invite")
+                if not remote or not remote:IsA("RemoteFunction") then
+                    inviteStatus:SetDesc("ไม่พบ party_invite — ใช้ในล็อบบี้")
+                else
+                    local online = {}
+                    for _, player in ipairs(Players:GetPlayers()) do online[clean(player.Name)] = player end
+                    local lines = {}
+                    for index, name in ipairs(config.names) do
+                        if index > REQUIRED_PLAYERS - 1 then break end
+                        local player = online[name]
+                        if joined[name] then
+                            table.insert(lines, name .. " | Joined")
+                        elseif not player then
+                            table.insert(lines, name .. " | Not in this server")
+                        elseif player ~= LP then
+                            table.insert(lines, name .. " | Waiting for acceptance")
+                            if not inviteInFlight[name] and os.clock() - (inviteHistory[name] or -math.huge) >= 5 then
+                                inviteHistory[name] = os.clock()
+                                inviteInFlight[name] = true
+                                task.spawn(function()
+                                    if S.running and S.enabled and config.autoInvite and not S.busy then
+                                        local currentCount, currentMembers = partyCount()
+                                        if currentCount and currentCount < REQUIRED_PLAYERS and not currentMembers[name] then
+                                            local ok, err = pcall(function() return remote:InvokeServer(player) end)
+                                            if not ok and S.running then warn("[Summer Invite] " .. tostring(err)) end
+                                        end
+                                    end
+                                    inviteInFlight[name] = nil
+                                end)
+                            end
+                        end
+                    end
+                    inviteStatus:SetDesc(#lines > 0 and table.concat(lines, "\n") or "กรอก Username แล้วกดเพิ่มชื่อ")
+                end
+            end
+        else
+            inviteStatus:SetDesc("ออโต้เชิญหยุดอยู่ / กำลังเริ่มด่าน")
+        end
+    end
+end)
+local function visible(object)
+    local node = object
+    while node and node ~= PG do
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        if node:IsA("ScreenGui") and not node.Enabled then return false end
+        node = node.Parent
+    end
+    return node == PG
+end
+local function startButton()
+    local result
+    for _, object in ipairs(PG:GetDescendants()) do
+        if (object:IsA("TextButton") or object:IsA("TextLabel"))
+            and visible(object) then
+            local text = clean(object.Text)
+            if text == "start" or text == "เริ่ม" then
+                local node = object
+                while node and node ~= PG and not node:IsA("GuiButton") do
+                    node = node.Parent
+                end
+                if node and node:IsA("GuiButton") and visible(node) then
+                    if result and result ~= node then return nil end
+                    result = node
+                end
+            end
+        end
+    end
+    return result
+end
+local function click(target)
+    if type(getconnections) ~= "function" then
+        error("getconnections unavailable; press Start manually")
+    end
+    for _, signal in ipairs({target.Activated, target.MouseButton1Click}) do
+        local fired = false
+        for _, connection in ipairs(getconnections(signal)) do
+            if connection.Enabled ~= false then
+                local ok = pcall(function() connection:Fire() end)
+                if ok then fired = true end
+            end
+        end
+        if fired then return end
+    end
+    error("Cannot activate Start; press it manually")
+end
+local function toggle()
+    if S.busy and not S.enabled then
+        status("กำลังรอคำตอบจากเซิร์ฟเวอร์ กรุณารอสักครู่")
+        return
+    end
+    S.enabled = not S.enabled
+    status(S.enabled and "Waiting for party... (F6 pause)" or "Paused | F6 to start")
+end
+control:OnChanged(function(value)
+    if syncing or value == S.enabled then return end
+    toggle()
+end)
+table.insert(S.connections, UIS.InputBegan:Connect(function(input, processed)
+    if not processed and not UIS:GetFocusedTextBox() and input.KeyCode == Enum.KeyCode.F6 then toggle() end
+end))
+table.insert(S.connections, LP.OnTeleport:Connect(function(state)
+    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+        S.enabled = false
+        status("Teleporting...")
+    end
+end))
+status("Waiting for party | Target " .. REQUIRED_PLAYERS .. " | F6 pause")
+task.spawn(function()
+    local stableAt
+    local selectionRevision = S.selectionRevision
+    while S.running do
+        task.wait(0.5)
+        if Fluent.Unloaded then S.stop(); break end
+        if not S.running then break end
+        if selectionRevision ~= S.selectionRevision then
+            stableAt = nil
+            selectionRevision = S.selectionRevision
+        end
+        if S.enabled and not S.busy then
+            local count = partyCount()
+            if count ~= REQUIRED_PLAYERS then
+                stableAt = nil
+                status(count and ("Party " .. count .. "/" .. REQUIRED_PLAYERS .. " | F6 pause")
+                    or "Open the party invite menu once so members can be read")
+            else
+                stableAt = stableAt or os.clock()
+                status("Party " .. count .. "/" .. REQUIRED_PLAYERS .. " | Checking...")
+                if os.clock() - stableAt >= STABLE_SECONDS then
+                    S.busy = true
+                    local ok, err = pcall(function()
+                        local endpoints = RS:FindFirstChild("endpoints")
+                        local remotes = endpoints and endpoints:FindFirstChild("client_to_server")
+                        local remote = remotes and remotes:FindFirstChild("open_event_portal")
+                        assert(remote and remote:IsA("RemoteFunction"), "Run in the lobby")
+                        assert(not startButton(), "A portal is already open; cancel it first")
+                        status("Opening Summer Hard...")
+                        remote:InvokeServer("summer2_event", {difficulty = "Hard"})
+                        local deadline = os.clock() + 15
+                        repeat
+                            task.wait(0.3)
+                            if not S.running or not S.enabled then return end
+                            assert(partyCount() == REQUIRED_PLAYERS, "Party changed; portal left open, Start not pressed")
+                            local start = startButton()
+                            if start then
+                                click(start)
+                                status("Start sent; waiting for game teleport")
+                                return
+                            end
+                        until os.clock() >= deadline
+                        error("Start not found; check event availability or portal message")
+                    end)
+                    S.enabled = false
+                    S.busy = false
+                    if S.running then refreshControls() end
+                    stableAt = nil
+                    if not ok then
+                        warn("[Summer Party] " .. tostring(err))
+                        status(tostring(err) .. " | F6 retry")
+                    end
+                end
+            end
+        else
+            stableAt = nil
+        end
+    end
+end)
